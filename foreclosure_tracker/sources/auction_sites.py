@@ -162,9 +162,22 @@ def towne(http, site, today):
     return out
 
 
+def _month_day(text, after):
+    """'3/2' or '3/2/27' as the first such date on or after `after` (None if not a date)."""
+    parts = [int(x) for x in text.split("/")]
+    try:
+        if len(parts) == 3:
+            return date(parts[2] + (2000 if parts[2] < 100 else 0), parts[0], parts[1])
+        d = date(after.year, parts[0], parts[1])
+        return d if d >= after else d.replace(year=after.year + 1)
+    except ValueError:
+        return None
+
+
 def atlantic(http, site, today):
     """Atlantic Auctioneers: one table of Date, Time, Address, City, ST, Deposit, Status
-    ("ON", "cancelled", "postponed to 12/8 at 11am"; the Date column is already the new date)."""
+    ("ON", "cancelled", "postponed to 3/2 at 12:00 pm"). The Date column sometimes already shows
+    the new date and sometimes still the old one; a later date in the status wins."""
     r = http.get(site["url"])
     soup = BeautifulSoup(r.text, "lxml")
     out = []
@@ -182,6 +195,13 @@ def atlantic(http, site, today):
         rec["original_date"] = ""
         rec["deposit"] = P.fmt_money(P.parse_money(cells[5])) or rec["deposit"]
         rec["status"] = _norm_status(cells[6]) or "Scheduled"
+        # "postponed to 3/2 at 12:00 pm": the Date column may still show the old date.
+        moved = re.search(r"postponed\s+to\s+(\d{1,2}/\d{1,2}(?:/\d{2,4})?)(?:\s+at\s+(.+))?", cells[6], re.I)
+        if moved:
+            new = _month_day(moved.group(1), date.fromisoformat(rec["auction_date"]))
+            if new and new.isoformat() > rec["auction_date"]:
+                rec["original_date"], rec["auction_date"] = rec["auction_date"], new.isoformat()
+                rec["auction_time"] = P.parse_time(moved.group(2) or "") or rec["auction_time"]
         rec["skip_detail"] = True  # no per-listing pages
         out.append(rec)
     return out

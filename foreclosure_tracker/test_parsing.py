@@ -467,6 +467,12 @@ def test_atlantic_table():
         ("2026-11-24", "12:00 PM", "Springfield", "$10,000", "Scheduled")
     assert recs["8 Harriet Rd"]["status"] == "Cancelled"
     assert (recs["22 Rock Ct"]["status"], recs["22 Rock Ct"]["auction_date"]) == ("Postponed", "2026-12-08")
+    page2 = "<table>" + row("12/2/2026", "12:00 PM", "231 Rosewell St", "Springfield", "MA", "$10,000",
+                            "postponed to 3/2 at 1:00 pm") + "</table>"
+    Resp.text = page2
+    r = A.atlantic(Http(), {"name": "Atlantic Auctioneers", "url": "x"}, date(2026, 12, 2))[0]
+    assert (r["status"], r["auction_date"], r["original_date"], r["auction_time"]) == \
+        ("Postponed", "2027-03-02", "2026-12-02", "1:00 PM")
 
 
 def test_september_dates_and_street_sweep():
