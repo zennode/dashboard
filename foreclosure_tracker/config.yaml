@@ -91,4 +91,7 @@ auction_sites:
   - {name: Biffway, url: "https://www.gotoauction.com/companies/view/1846/Biff-Way-Auctions-Inc.html", blocked: "gotoauction.com's Cloudflare browser check refuses automated readers"}
   - {name: Strategic Auction, url: "https://www.strategicauctionalliance.com/", blocked: "the site drops automated connections"}
   # Marcella (Facebook page only) cannot be read automatically.
+  # Law firms that post the sales they are running. No auctioneer is named, but the list
+  # confirms a notice's date and address and shows when a sale has been pulled.
+  - {name: Brock & Scott sale list, url: "https://www.brockandscott.com/foreclosure-sales/?_sft_foreclosure_state=ma", parser: brockscott, law_firm: "Brock & Scott", kind: "Law firm sale list"}
   - {name: Bank Owned Properties, url: "https://www.bankownedproperties.org/bankhomes/MASSACHUSETTS/HAMPDEN.html?property_type=FORECLOSURE"}

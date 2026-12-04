@@ -36,10 +36,26 @@ OTHER_REGISTRY = re.compile(
 )
 
 GIVEN_BY_RE = re.compile(
-    r"(?:mortgage\s+(?:given|executed|granted)\s+by|executed\s+by)\s+(.+?)\s+(?:as\s+mortgagors?\s+)?(?:to|in\s+favor\s+of)\s+(.+?)"
+    r"(?:mortgage,?\s+(?:given|executed|granted)\s+by|executed\s+by)\s+(.+?)\s+(?:as\s+mortgagors?\s+)?(?:to|in\s+favor\s+of)\s+(.+?)"
     r"(?:,?\s+(?:dated|said\s+mortgage|and\s+recorded|recorded|as\s+mortgagee\b|its\s+successors)|\s*\.\.\.|$)",
     re.I | re.S,
 )
+# What follows a party's name: '(the "Mortgagor")', ', a Massachusetts limited liability company',
+# ', a lending institution, with a usual place of business at 119 Russell Street, Littleton'.
+PARTY_TAIL_RE = re.compile(
+    r"\s*\((?:the|hereinafter)?[\s\"“”']*(?:Mortgag|Borrower|Lender)[^)]*\).*"
+    r"|\s*,?\s+an?\s+(?:[A-Z][a-z]+\s+)?(?:limited\s+liability|lending\s+institution|corporation|"
+    r"banking|bank\b|credit\s+union|co-?operative|nonprofit|trust\s+company|limited\s+partnership).*"
+    r"|\s*,?\s+(?:with|having)\s+(?:an?|its)\s+(?:usual|principal|address|mailing|place).*", re.I | re.S)
+
+
+def _party(name):
+    return PARTY_TAIL_RE.sub("", name).strip(" ,")
+
+
+# A town named only as part of a bank or a street ("Westfield Bank", "74 Webster Road").
+NOT_THE_TOWN = (r"(?:Savings|Bank|Co-?operative|Cooperative|Credit|Five|National|Federal|Trust|Mortgage|"
+                r"Institution|" + P.STREET_TYPES + r")\b")
 NOMINEE_RE = re.compile(r"nominee\s+for\s+(.+?)(?:,|\s+its\s+successors|\s+dated|\s*\.\.\.|$)", re.I)
 DATED_RE = re.compile(r"dated\s+(?:as\s+of\s+)?(" + P.MONTHS + r"\s+\d{1,2},?\s+\d{4}|\d{1,2}/\d{1,2}/\d{4})", re.I)
 EXECUTED_ON_RE = re.compile(r"on\s+(\d{1,2}/\d{1,2}/\d{4})\s+a\s+certain\s+mortgage", re.I)
@@ -209,7 +225,9 @@ def parse_notice(row, today=None):
         nom = NOMINEE_RE.search(text[g.start(2):])
         if nom:
             lender = P.clean(nom.group(1)).strip(" ,")
-        if text.rstrip(" .").endswith(lender):  # the snippet was cut off mid-name
+        if _party(lender) != lender or _party(borrower) != borrower:
+            borrower, lender = _party(borrower), _party(lender)
+        elif text.rstrip(" .").endswith(lender):  # the snippet was cut off mid-name
             lender = lender + "..." if len(lender) >= 6 else ""
     if kind == "Land Court filing":
         to = LAND_COURT_TO_RE.search(text)
@@ -370,6 +388,12 @@ def _ordinal(n):
     return f"{n}{suffix}"
 
 
+def _only_a_name(town, snippet):
+    """The excerpt shows this town only inside a bank's or a street's name."""
+    uses = [m.end() for m in re.finditer(r"\b" + re.escape(town) + r"\b", snippet, re.I)]
+    return bool(uses) and all(re.match(r"\s+" + NOT_THE_TOWN, snippet[e:e + 20], re.I) for e in uses)
+
+
 def apply_probe(notices, facts):
     """Copy unambiguous facts onto each notice (a notice spans several publication ids)."""
     for n in notices:
@@ -395,5 +419,5 @@ def apply_probe(notices, facts):
         firms = merged.get("law_firm", set())
         if len(firms) == 1:
             n["law_firm"] = next(iter(firms))
-        n["probe_towns"] = sorted(merged.get("town", ()))
+        n["probe_towns"] = sorted(t for t in merged.get("town", ()) if not _only_a_name(t, n.get("snippet", "")))
     return notices

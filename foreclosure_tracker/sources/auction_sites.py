@@ -9,6 +9,7 @@ date, time, deposit and status out of that block's text.
 import json
 import logging
 import re
+import time
 from datetime import date
 from urllib.parse import urljoin
 
@@ -207,6 +208,46 @@ def atlantic(http, site, today):
     return out
 
 
+def brockscott(http, site, today):
+    """Brock & Scott (a foreclosure law firm) posts every sale it is running: County, Sale
+    Date, State, Court #, Case #, Address, Opening Bid, Book/Page, 20 to a page. It doesn't
+    name the auctioneer, but it confirms the date and address of sales we otherwise only
+    know from the legal notice, and a sale that drops off it has likely been called off."""
+    out, base = [], site["url"].split("?")[0].rstrip("/")
+    query = "?" + site["url"].split("?")[1] if "?" in site["url"] else ""
+    for page in range(1, 16):
+        if page > 1:
+            time.sleep(1)  # the site's robots.txt asks for a second between requests
+        soup = BeautifulSoup(http.get(site["url"] if page == 1 else f"{base}/page/{page}/{query}").text, "lxml")
+        rows = [tr.find_all("td") for tr in soup.find_all("tr")]
+        rows = [tds for tds in rows if len(tds) >= 8]
+        if not rows:
+            break
+        for tds in rows:
+            cells = [P.clean(td.get_text(" ")) for td in tds]
+            # "56 Driscolls Ln   Whitinsville (Northbridge), Massachusetts 01588"
+            m = re.match(r"(.+?)\s{2,}([^,]+),\s*Massachusetts", tds[5].get_text(" ").replace("\xa0", " ").strip())
+            when = re.match(r"(\d{1,2}/\d{1,2}/\d{4})\W*(.*)", cells[1])
+            if cells[2] != "MA" or not m or not when:
+                continue
+            town, county = resolve_town(P.clean(m.group(2)))
+            if not town:
+                continue
+            rec = build_record(site["name"], site["url"], P.clean(m.group(1)), town, county, "", today)
+            d = P.parse_date(when.group(1), today)
+            rec.update({"auction_date": d.isoformat() if d else "", "auction_time": P.parse_time(when.group(2)) or "",
+                        "status": "Scheduled", "original_date": "", "skip_detail": True,
+                        "book_page": P.parse_book_page(f"Book {cells[7].replace('/', ' Page ')}") if "/" in cells[7] else "",
+                        "law_firm": site.get("law_firm", "")})
+            bid = P.parse_money(cells[6])
+            if bid:
+                rec["opening_bid"] = P.fmt_money(bid)
+            out.append(rec)
+        if len(rows) < 20:
+            break
+    return out
+
+
 def servicelink(http, site, today):
     """ServiceLink Auction: its site is a JavaScript app, but it reads a public JSON feed."""
     r = http.get("https://www.servicelinkauction.com/api/listingsvc/v1/listings?state=MA&limit=100",
@@ -316,6 +357,9 @@ def squarespace_events(http, site, today, details=None):
             if len(parts) < 2:
                 continue
             street, place = parts[0], parts[1]
+            # "1209 Hazelwood Way, Unit 1209, Clinton": the unit sits between street and town.
+            if len(parts) > 2 and re.match(r"(?:Unit|Apt|Apartment|Suite|Ste|#)", place, re.I):
+                street, place = f"{street}, {place}", parts[2]
         town, county = resolve_town(place)
         if not town:
             continue
@@ -623,7 +667,7 @@ def _from_page_text(page_text, addr, town, county, site, today, detail):
 
 PARSERS = {"commonwealth": commonwealth, "baystate": baystate, "towne": towne, "posnik": posnik,
            "servicelink": servicelink, "zekos": zekos, "amg": amg,
-           "landmark": landmark, "atlantic": atlantic}
+           "landmark": landmark, "atlantic": atlantic, "brockscott": brockscott}
 
 
 def scrape_site(http, site, today=None, towns=None):

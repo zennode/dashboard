@@ -45,6 +45,7 @@ COUNTY_TOWNS = {
 
 # Village / postal names that listings use instead of the municipality name.
 VILLAGES = {
+    "Whatley": "Whately",  # a common misspelling (Pesco's site)
     "Indian Orchard": "Springfield", "Sixteen Acres": "Springfield",
     "Feeding Hills": "Agawam", "Florence": "Northampton", "Leeds": "Northampton",
     "Bay State Village": "Northampton", "Turners Falls": "Montague",

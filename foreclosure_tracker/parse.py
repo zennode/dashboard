@@ -20,7 +20,8 @@ ADDRESS_RE = re.compile(
     r"(?:\s+(?:North|South|East|West|N|S|E|W)\.?)?"
     r"(?:\s+[A-Z0-9][\w'’.-]*){1,5}?\s+"                                # street name words
     r"(?:" + STREET_TYPES + r")\b\.?"
-    r"(?:\s*(?:,\s*)?(?:Unit|Apt|Apartment|#|Suite|Ste)\.?\s*[\w-]+)?)",
+    r"(?:\s*(?:,\s*)?(?:Unit|Apt|Apartment|#|Suite|Ste)\.?\s*[\w-]+"
+    r"|\s+\d{1,4}[A-Za-z]?(?=\s*,))?)",                                # bare unit: "330 Sunderland Rd 14, Worcester"
     re.IGNORECASE,
 )
 

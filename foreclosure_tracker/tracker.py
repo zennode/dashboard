@@ -100,6 +100,8 @@ def load_config(path):
         raise SystemExit(f"Unknown towns in config.yaml: {unknown}")
     cfg["counties"], cfg["town_set"] = counties, set(towns) - set(excluded)
     cfg["likely_septic"] = set(cfg.get("likely_septic_towns") or [])
+    # Sale lists kept by law firms: they confirm a sale but aren't the auctioneer.
+    cfg["law_firm_sites"] = {s["name"]: s["law_firm"] for s in cfg.get("auction_sites", []) if s.get("law_firm")}
     return cfg
 
 
@@ -149,7 +151,7 @@ def scrape_sites(cfg, today, now_str):
             note = site.get("note", "")
             if not err and not recs:
                 note = note or "Nothing in our towns right now (or the site loads its list with JavaScript - spot-check it)."
-            health.append({"Source": site["name"], "Kind": "Auction site", "URL": site["url"],
+            health.append({"Source": site["name"], "Kind": site.get("kind", "Auction site"), "URL": site["url"],
                            "Last Run (ET)": now_str,
                            "Result": "BLOCKED" if site.get("blocked") else "ERROR" if err else "OK",
                            "Listings In Our Towns": len(recs),
@@ -316,7 +318,7 @@ def notice_only_records(notices, today):
 
 STREET_WORDS = {"ST", "STREET", "RD", "ROAD", "AVE", "AV", "AVENUE", "DR", "DRIVE", "LN", "LANE", "CT", "COURT",
                 "PL", "PLACE", "TER", "TERR", "TERRACE", "WAY", "CIR", "CIRCLE", "BLVD", "PKWY", "HWY", "EXT",
-                "N", "S", "E", "W", "UNIT", "APT"}
+                "TE", "TR", "LA", "CI", "CR", "WY", "BL", "N", "S", "E", "W", "UNIT", "APT"}
 LOCATE_QUERIES = 60  # notice-text searches allowed per notice, ever (results are saved)
 
 
@@ -324,17 +326,23 @@ class _OutOfQueries(Exception):
     pass
 
 
-def _street_word(site_addr):
-    """The most distinctive word of a street address: '22 SORRENTO ST' -> 'SORRENTO'."""
+def _street_word(site_addr, avoid=()):
+    """The most distinctive word of a street address: '22 SORRENTO ST' -> 'SORRENTO'.
+    Words in `avoid` are passed over when the street has another."""
     words = [w for w in re.findall(r"[A-Z0-9']+", re.sub(r"#.*", "", site_addr.upper()))
              if w not in STREET_WORDS and not w.isdigit()]
+    words = [w for w in words if w not in avoid] or words
     return max(words, key=len) if words else ""
 
 
 SUFFIXES = {"ST": "Street", "RD": "Road", "AVE": "Avenue", "AV": "Avenue", "DR": "Drive", "LN": "Lane",
             "CT": "Court", "PL": "Place", "TER": "Terrace", "TERR": "Terrace", "CIR": "Circle",
-            "BLVD": "Boulevard", "PKWY": "Parkway", "HWY": "Highway", "WAY": "Way", "SQ": "Square"}
+            "BLVD": "Boulevard", "PKWY": "Parkway", "HWY": "Highway", "WAY": "Way", "SQ": "Square",
+            # Springfield's and a few other assessors' two-letter forms.
+            "TE": "Terrace", "LA": "Lane", "CI": "Circle", "WY": "Way", "BL": "Boulevard",
+            "TR": "Terrace/Trail", "CR": "Circle/Crescent"}
 LOCATE_VERSION = 2  # bump to re-check every saved answer
+LOCATE_RETRY = 3    # bump to try again the notices that got no answer
 
 
 def _street_phrases(site_addr):
@@ -346,7 +354,7 @@ def _street_phrases(site_addr):
     for i, w in enumerate(words):
         if w in SUFFIXES and i:
             name = " ".join(x.title() for x in words[:i])
-            return m.group(1), [f"{name} {SUFFIXES[w]}", f"{name} {w.title()}"]
+            return m.group(1), [f"{name} {full}" for full in SUFFIXES[w].split("/")] + [f"{name} {w.title()}"]
     return m.group(1), [" ".join(x.title() for x in words)]
 
 
@@ -370,7 +378,8 @@ def locate_by_notice_text(records, gis, state, today, towns, http_factory=Http):
         if (a.get("address") and not by_name) or not n.get("borrower") or not n.get("county"):
             continue
         saved = store.get(key)
-        if saved and (saved.get("site_address") or saved.get("checked", "") >= (today - timedelta(days=14)).isoformat()):
+        if saved and (saved.get("site_address") or (saved.get("try") == LOCATE_RETRY and
+                      saved.get("checked", "") >= (today - timedelta(days=14)).isoformat())):
             if saved.get("site_address"):
                 a["gis"], a["address"], a["town"] = saved, saved["site_address"], saved["town"]
                 _note_found_address(a)
@@ -390,8 +399,10 @@ def locate_by_notice_text(records, gis, state, today, towns, http_factory=Http):
             exact = [r for r in cands if owner_matches(r.get("OWNER1"), pats)]
             if 1 < len(exact) <= 8:
                 cands = exact
-        if not cands or not last:
-            store[key] = {"checked": today.isoformat()}
+        nothing = {"checked": today.isoformat(), "try": LOCATE_RETRY}
+        # A company has no last name to search with; its one parcel can still be checked.
+        if not cands or (not last and not by_name):
+            store[key] = dict(nothing)
             if by_name:
                 _forget_address(a)
             continue
@@ -416,6 +427,8 @@ def locate_by_notice_text(records, gis, state, today, towns, http_factory=Http):
 
         def fits(r):
             num, streets = _street_phrases(str(r.get("SITE_ADDR") or ""))
+            if not last:  # "EZ Learning Realty LLC": the notice must give the parcel's full address
+                return bool(num and any(says(f"{num} {p}", "EXACT") for p in streets))
             return bool(num and streets and any(says(p, "EXACT") for p in streets)
                         and says(f"{last[0]} {num}") and town_ok(r["_town"]))
 
@@ -442,14 +455,15 @@ def locate_by_notice_text(records, gis, state, today, towns, http_factory=Http):
             _note_found_address(a)
             log.info("located %s: %s, %s", n["borrower"], res["site_address"], res["town"])
         else:
-            store[key] = {"checked": today.isoformat()}
+            store[key] = dict(nothing)
             if by_name:
                 log.info("not confirmed by the notice text, dropped: %s at %s", n["borrower"], a["address"])
                 _forget_address(a)
 
 
 SWEEP_VERSION = 1
-SWEEP_QUERIES = 500   # notice-text searches per run for the street sweep; the rest wait for the next run
+SWEEP_RETRY = 2       # bump to sweep again the notices that got a street only, or nothing
+SWEEP_QUERIES = 600   # notice-text searches per run for the street sweep; the rest wait for the next run
 SWEEP_CHUNK = 80
 # Street words that are in every notice anyway (the registry, the boilerplate).
 SWEEP_SKIP = {"MASSACHUSETTS", "COUNTY", "PAGE", "BOOK", "FIRST", "SECOND", "THIRD", "STATE", "BANK", "PRICE",
@@ -479,7 +493,7 @@ def locate_by_street_sweep(records, gis, state, today, towns, http_factory=Http)
         if a.get("address") or not n.get("county") or not n.get("last_published"):
             continue
         saved = store.get(key)
-        if saved:
+        if saved and (saved.get("site_address") or saved.get("try") == SWEEP_RETRY):
             _use_sweep_result(a, saved)
             continue
         town = a.get("town") or _town_from_notice(n.get("probe_towns", []), n["county"])
@@ -497,7 +511,7 @@ def locate_by_street_sweep(records, gis, state, today, towns, http_factory=Http)
             continue
         for key, a, n in group:
             res = found.get(key) or {}
-            res["checked"] = today.isoformat()
+            res["checked"], res["try"] = today.isoformat(), SWEEP_RETRY
             store[key] = res
             _use_sweep_result(a, res)
             log.info("street sweep: %s in %s -> %s", n.get("borrower") or n["notice_id"], town,
@@ -520,11 +534,17 @@ def _use_sweep_result(a, res):
 def _sweep_town(gis, county, town, group, today, budget, http_factory):
     """{record key: result} for the notices in `group`, all in `town`."""
     streets = {}  # distinctive word -> {street phrase: {house number: assessor row}}
+    common = SWEEP_SKIP | {town.upper(), county.upper()}
     for r in gis._rows(town):
         addr = str(r.get("SITE_ADDR") or "")
-        word = _street_word(addr)
         m = re.match(r"\s*(\d+)?[\d\s-]*\s*(.+)", re.sub(r"[.,]", " ", re.sub(r"#.*", "", addr.upper())))
-        if len(word) < 3 or word in SWEEP_SKIP or word == town.upper() or word == county.upper() or not m:
+        # The street's most telling word; "NORTH MAIN ST" is searched as MAIN. A street made
+        # only of everyday words ("STATE RD", "NORTH ST") has none and is searched by its
+        # whole name instead (kept under "" below).
+        word = _street_word(addr, common)
+        if word in common:
+            word = ""
+        if (word and len(word) < 3) or not m:
             continue
         # Vacant-lot entries: "N/S CHRISTIAN LN", "A PEARL ST", "REAR MAIN ST".
         name = re.sub(r"^(?:(?:[NSEW]/S|[A-DF-MO-RT-VX-Z]|REAR|OFF|LOT)\s+)+", "", m.group(2).strip())
@@ -559,12 +579,14 @@ def _sweep_town(gis, county, town, group, today, budget, http_factory):
         mid = len(items) // 2
         return {**split(items[:mid], test, got), **split(items[mid:], test, got)}
 
-    word_hits, words = {}, sorted(streets)
+    word_hits, words = {}, sorted(w for w in streets if w)
+    if "" in streets:
+        word_hits[""] = set(target)
     for i in range(0, len(words), SWEEP_CHUNK):
         word_hits.update(split(words[i:i + SWEEP_CHUNK], lambda c: ids(" ".join(c), "OR"), set(target)))
     houses, on_street = {}, {}  # notice id -> [assessor rows] / [street phrases]
     for word, hit in sorted(word_hits.items()):
-        if len(hit) > max(3, len(target) // 2) and len(target) > 3:
+        if word and len(hit) > max(3, len(target) // 2) and len(target) > 3:
             continue  # in most of the notices: boilerplate, not a street
         for phrase, nums in streets[word].items():
             variants = [phrase] + [f"{' '.join(phrase.split()[:-1])} {abbr.title()}"
@@ -652,6 +674,33 @@ def fold_into_listings(auctions, notice_only):
     return out
 
 
+def later_date_from_notice(auctions, cfg):
+    """A sale known only from a law firm's list, whose legal notice names a later date: the
+    firm's list can lag a postponement, so the later date stands, as it does between sites."""
+    firms = cfg.get("law_firm_sites", {})
+    for a in auctions.values():
+        n = (a.get("notices") or [{}])[0]
+        if (a.get("sources") and all(s in firms for s in a["sources"]) and a.get("auction_date")
+                and (n.get("auction_date") or "") > a["auction_date"]):
+            a["original_date"] = a.get("original_date") or a["auction_date"]
+            a["auction_date"], a["auction_time"] = n["auction_date"], n.get("auction_time") or a.get("auction_time", "")
+
+
+def flag_missing_from_firm_lists(notice_only, cfg, health, today):
+    """A notice-only sale coming up soon whose law firm posts its sales, and isn't on that
+    list: the firm has probably cancelled or moved it. Said on the row, not acted on."""
+    read_ok = {h["Source"] for h in health if h and h["Result"] == "OK" and h["Listings In Our Towns"]}
+    for site, firm in cfg.get("law_firm_sites", {}).items():
+        if site not in read_ok:
+            continue
+        for a in notice_only.values():
+            n = (a.get("notices") or [{}])[0]
+            soon = today.isoformat() <= (a.get("auction_date") or "") <= (today + timedelta(days=21)).isoformat()
+            if n.get("law_firm") == firm and soon:
+                a["status_note"] = "; ".join(x for x in (a.get("status_note"), (
+                    f"Not on the {site} today - the firm may have cancelled or postponed it; call to confirm")) if x)
+
+
 def _may_be_tracked(a, towns):
     """A notice-only sale we couldn't place: keep it unless every town its notice names is
     one we don't track (e.g. only "Fitchburg" and "Worcester", the registry's name)."""
@@ -698,7 +747,9 @@ def enrich(auctions, gis, towns):
                 a["town"] = res["town"]
                 _note_found_address(a)
             elif not a.get("town"):
-                a["town"] = _town_from_notice(named, n["county"])
+                # Every town the notice names counts here, tracked or not: a notice naming
+                # Fitchburg and (in its lender's address) Webster is not a Webster sale.
+                a["town"] = _town_from_notice(n.get("probe_towns", []), n["county"])
 
 
 # ---------------------------------------------------------------- rows
@@ -727,9 +778,16 @@ def build_row(key, a, cfg):
     last_sale = ""
     if g.get("last_sale_date"):
         last_sale = f"{g['last_sale_date']} for {P.fmt_money(g.get('last_sale_price'))}" if g.get("last_sale_price") else g["last_sale_date"]
-    status_note = a.get("status_note", "")
+    status_note = "; ".join(dict.fromkeys(x for x in a.get("status_note", "").split("; ") if x))
     if a["status"] == "Postponed" and a.get("original_date"):
         status_note = status_note or f"Postponed from {_us(a['original_date'])}"
+    found_on = [s for s in a.get("sources", []) if s != "Legal notice"]
+    firms = cfg.get("law_firm_sites", {})
+    hosts = [s for s in found_on if s not in firms]
+    if found_on and not hosts and a["status"] == "Scheduled":
+        status_note = "; ".join(x for x in (status_note, (
+            f"Confirmed on the {found_on[0]} (the foreclosing law firm) - no auctioneer's site lists it yet; "
+            "call the firm for the auctioneer")) if x)
     return {
         "Key": key,
         "Mortgage Amount": n.get("mortgage_amount", ""),
@@ -755,9 +813,10 @@ def build_row(key, a, cfg):
         "Deposit": a.get("deposit") or n.get("deposit", ""),
         "Opening Bid": a.get("opening_bid", ""),
         "Auction Company": (a.get("auction_company", "") or n.get("auction_company", "")
-                            or ", ".join(s for s in a.get("sources", []) if s != "Legal notice")
+                            or ", ".join(hosts or found_on)
                             or ("From Public Notice" if notices else "")),
-        "Law Firm (Notice)": n.get("law_firm", ""),
+        "Law Firm (Notice)": n.get("law_firm", "") or a.get("law_firm", "") or next(
+            (firms[s] for s in found_on if s in firms), ""),
         "Status": a["status"],
         "Original Date": _us(a.get("original_date", "")),
         "Times Postponed": times_postponed or "",
@@ -1044,6 +1103,7 @@ def run(cfg, writer, state_path, today=None):
     if notice_health["Result"] == "OK":
         public_notices.apply_probe(sale_notices, notice_facts(cfg, state, today))
     unmatched = match_notices(auctions, sale_notices)
+    later_date_from_notice(auctions, cfg)
     notice_only = notice_only_records(unmatched, today)
     tabs = cfg["tabs"]
     # Rows move between the two tabs as their status changes, so look for typed-in notes on both.
@@ -1057,6 +1117,7 @@ def run(cfg, writer, state_path, today=None):
     notice_only = {k: a for k, a in notice_only.items() if a["town"] in cfg["town_set"]
                    or (not a["town"] and _may_be_tracked(a, cfg["town_set"]))}
     auctions.update(notice_only)
+    flag_missing_from_firm_lists(notice_only, cfg, health, today)
 
     for n in land_court:
         if n["address"]:
