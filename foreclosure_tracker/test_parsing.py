@@ -554,3 +554,111 @@ def test_typed_notes_follow_a_new_key():
     a, b, c = keep_sheet_edits(rows, typed, {"Team Notes"}, {"Tax / Water / Sewer Liens"})
     assert (a["Team Notes"], a["Tax / Water / Sewer Liens"]) == ("VA called", "MLC")
     assert b["Team Notes"] == "own note" and c["Team Notes"] == ""  # k2 still has its own row
+
+
+def test_law_firm_list_and_hard_notices():
+    from datetime import date
+    import parse as P
+    import tracker as T
+    from sources import auction_sites as A
+    from sources import public_notices as N
+
+    # A unit number with no "Unit": the town after it still counts.
+    assert P.find_addresses("SALE 330 Sunderland Rd 14, Worcester, MA 01604 By")[0][2:4] == ("330 Sunderland Rd 14", "Worcester")
+
+    def notice(snippet):
+        return N.parse_notice({"snippet": snippet, "notice_id": "1", "newspaper": "x",
+                               "published": "Monday, November 30, 2026"})
+    n = notice('Power of Sale contained in a certain Mortgage, given by Kristee L. Lussier (the "Mortgagor"), to '
+               "Workers' Credit Union, a lending institution, with a usual place of business at 119 Russell "
+               'Street, Littleton, MA 01460 (the"Mortgagee"), dated August 23, 2013, Worcester County Registry')
+    assert (n["borrower"], n["lender"]) == ("Kristee L. Lussier", "Workers' Credit Union")
+    n = notice("Power of Sale in a certain Mortgage given by 279 PEARL STREET LLC , a Massachusetts limited "
+               "liability company to NEWPORT HOLDINGS LLC, a Massachusetts limited liability company with an "
+               "address of 74 Webster Road, W Worcester County Registry")
+    assert (n["borrower"], n["lender"]) == ("279 PEARL STREET LLC", "NEWPORT HOLDINGS LLC")
+    # "74 Webster Road" and "Westfield Bank" don't make it a Webster or Westfield sale.
+    n.update(ids=["1"], snippet=n["snippet"])
+    N.apply_probe([n], {"1": {"town": {"Webster", "Fitchburg", "Worcester"}}})
+    assert n["probe_towns"] == ["Fitchburg", "Worcester"]
+    assert T._town_from_notice(n["probe_towns"], "Worcester") == "Fitchburg"
+    assert N._only_a_name("Westfield", "to Westfield Bank dated")
+    assert not N._only_a_name("Westfield", "to Westfield Bank, 12 Elm St, Westfield, MA")
+
+    # Springfield's assessor writes "TE" for Terrace; streets made of everyday words keep their name.
+    assert "Osborne Terrace" in T._street_phrases("126 OSBORNE TE")[1]
+    assert T._street_word("12 NORTH MAIN ST", T.SWEEP_SKIP) == "MAIN"
+    assert T._street_word("226 STATE RD", T.SWEEP_SKIP) == "STATE"
+
+    def row(*c):
+        return "<tr>" + "".join(f"<td>{x}</td>" for x in c) + "</tr>"
+    page = ("<table><tr><th>County</th></tr>"
+            + row("Worcester", "<time>12/10/2026 <span>&middot; 12:00 PM</span></time>", "MA", "26 SM 001449", "26-08305-FC01",
+                  "56 Driscolls Ln   Whitinsville (Northbridge), Massachusetts 01588", "$0.00", "70208/79")
+            + row("Essex", "12/08/2026 · 2:00 PM", "MA", "x", "y", "147 Franklin Street   Haverhill, Massachusetts 01830", "$0.00", "1/2")
+            + row("Hampden", "12/18/2026 · 11:00 AM", "MA", "x", "y", "105 Labelle Cir   Chicopee, Massachusetts 01020", "$0.00", "")
+            + "</table>")
+
+    class Resp:
+        text = page
+
+    class Http:
+        def get(self, url, **kw):
+            return Resp()
+    site = {"name": "Brock & Scott sale list", "url": "https://x/foreclosure-sales/?s=ma", "law_firm": "Brock & Scott"}
+    recs = {r["address"]: r for r in A.brockscott(Http(), site, date(2026, 12, 4))}
+    assert set(recs) == {"56 Driscolls Ln", "105 Labelle Cir"}
+    r = recs["56 Driscolls Ln"]
+    assert (r["town"], r["auction_date"], r["auction_time"], r["book_page"], r["status"]) == (
+        "Northbridge", "2026-12-10", "12:00 PM", "Book 70208, Page 79", "Scheduled")
+
+    # On the sheet the firm's list is named only when no auctioneer lists the sale.
+    cfg = {"likely_septic": set(), "law_firm_sites": {site["name"]: "Brock & Scott"}}
+    a = {"address": "56 Driscolls Ln", "town": "Northbridge", "county": "Worcester", "auction_date": "2026-12-10",
+         "status": "Scheduled", "sources": ["Brock & Scott sale list", "Landmark"], "links": []}
+    assert T.build_row("k", a, cfg)["Auction Company"] == "Landmark"
+    a["sources"] = ["Brock & Scott sale list"]
+    row_ = T.build_row("k", a, cfg)
+    assert row_["Auction Company"] == "Brock & Scott sale list" and row_["Law Firm (Notice)"] == "Brock & Scott"
+    assert "call the firm" in row_["Status Notes"]
+
+    # A Brock & Scott notice due soon that isn't on the firm's list gets flagged.
+    only = {"N-1": {"auction_date": "2026-12-08", "notices": [{"law_firm": "Brock & Scott"}]},
+            "N-2": {"auction_date": "2026-12-08", "notices": [{"law_firm": "Harmon Law Offices"}]}}
+    health = [{"Source": site["name"], "Result": "OK", "Listings In Our Towns": 30}]
+    T.flag_missing_from_firm_lists(only, cfg, health, date(2026, 12, 4))
+    assert "may have cancelled" in only["N-1"]["status_note"] and "status_note" not in only["N-2"]
+
+
+def test_unit_in_event_title_and_misspelt_town():
+    from datetime import date
+    from sources import auction_sites as A
+    from towns import resolve_town
+    assert resolve_town("Whatley") == ("Whately", "Franklin")  # Pesco's spelling
+    page = ('<article class="eventlist-event eventlist-event--upcoming"><div class="eventlist-column-info">'
+            '<h1 class="eventlist-title"><a href="/e/1">1209 Hazelwood Way, Unit 1209, Clinton, MA 01510</a></h1>'
+            '<ul><li><time class="event-date" datetime="2026-12-10">Thursday, December 10, 2026</time>'
+            '<time class="event-time-12hr-start">2:00 PM</time></li></ul>'
+            '<p>Continued to January 14 at 2 PM</p></div></article>')
+
+    class Resp:
+        text, url = page, "http://www.landmarkauction.biz/"
+
+    class Http:
+        def get(self, url, **kw):
+            return Resp()
+    r = A.landmark(Http(), {"name": "Landmark", "url": Resp.url}, date(2026, 12, 4))[0]
+    assert (r["address"], r["town"], r["status"], r["auction_date"], r["original_date"]) == (
+        "1209 Hazelwood Way, Unit 1209", "Clinton", "Postponed", "2027-01-14", "2026-12-10")
+
+
+def test_notice_date_beats_a_lagging_firm_list():
+    import tracker as T
+    cfg = {"law_firm_sites": {"Brock & Scott sale list": "Brock & Scott"}}
+    au = {"a": {"sources": ["Brock & Scott sale list"], "auction_date": "2026-12-03", "auction_time": "11:00 AM",
+                "notices": [{"auction_date": "2026-12-17", "auction_time": "1:00 PM"}]},
+          "b": {"sources": ["Brock & Scott sale list", "Sullivan"], "auction_date": "2026-12-03",
+                "notices": [{"auction_date": "2026-12-17"}]}}
+    T.later_date_from_notice(au, cfg)
+    assert (au["a"]["auction_date"], au["a"]["original_date"], au["a"]["auction_time"]) == ("2026-12-17", "2026-12-03", "1:00 PM")
+    assert au["b"]["auction_date"] == "2026-12-03"  # an auctioneer's own listing is left alone
