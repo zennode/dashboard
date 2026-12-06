@@ -662,3 +662,35 @@ def test_notice_date_beats_a_lagging_firm_list():
     T.later_date_from_notice(au, cfg)
     assert (au["a"]["auction_date"], au["a"]["original_date"], au["a"]["auction_time"]) == ("2026-12-17", "2026-12-03", "1:00 PM")
     assert au["b"]["auction_date"] == "2026-12-03"  # an auctioneer's own listing is left alone
+
+
+def test_city_table_and_two_word_street_types():
+    from datetime import date
+    import parse as P
+    from sources import auction_sites as A
+    # "Hill" is a street type too; the address runs on to "Road".
+    assert P.find_addresses("305 Pine Hill Road, Orange, MA | 01/28/27")[0][2:4] == ("305 Pine Hill Road", "Orange")
+    assert P.find_addresses("12 Park Street, Ware, MA")[0][2] == "12 Park Street"
+    fix = lambda t: A.ASIDE_RE.sub("", A.AKA_STREET_RE.sub(r"\1 \2", t))
+    assert fix("305 Pinehill (aka Pine Hill Road), Orange, MA") == "305 Pine Hill Road, Orange, MA"
+    assert fix("134-136 Bay Street (AKA N S Bay Street), Springfield") == "134-136 Bay Street, Springfield"
+
+    def row(*c):
+        return "<tr>" + "".join(f"<td><div>{x}</div></td>" for x in c) + "</tr>"
+    page = ("<table>" + row("DATE", "TIME", "ADDRESS", "CITY", "DEPOSIT", "RESULTS")
+            + row("Nov 13, 2026", "11:00AM", "60 Tufts St #16", "Somerville", "$5,000", "SOLD")
+            + row("Dec 17, 2026", "11:00AM", "124B Riverview Place", "Southbridge", "$5,000", "")
+            + row("Dec 18, 2026", "11:00AM", "68 Olde Colonial Dr #2", "Gardner", "$5,000", "Cancelled") + "</table>")
+
+    class Resp:
+        text = page
+
+    class Http:
+        def get(self, url, **kw):
+            return Resp()
+    recs = {r["address"]: r for r in A.city_table(Http(), {"name": "Harvard", "url": "x"}, date(2026, 12, 6))}
+    assert set(recs) == {"124B Riverview Place", "68 Olde Colonial Dr #2"}
+    r = recs["124B Riverview Place"]
+    assert (r["town"], r["auction_date"], r["auction_time"], r["deposit"], r["status"]) == (
+        "Southbridge", "2026-12-17", "11:00 AM", "$5,000", "Scheduled")
+    assert recs["68 Olde Colonial Dr #2"]["status"] == "Cancelled"

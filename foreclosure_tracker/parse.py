@@ -19,7 +19,9 @@ ADDRESS_RE = re.compile(
     r"\b(\d{1,6}[A-Za-z]?(?:\s*[-–&/]\s*\d{1,6}[A-Za-z]?)?"            # house number(s)
     r"(?:\s+(?:North|South|East|West|N|S|E|W)\.?)?"
     r"(?:\s+[A-Z0-9][\w'’.-]*){1,5}?\s+"                                # street name words
-    r"(?:" + STREET_TYPES + r")\b\.?"
+    r"(?:(?:Hill|Park|Glen|Brook|Meadow|Meadows|Ridge|Point|Green|Village|Center|Common|Heights|Hollow|Landing)"
+    r"\s+(?:Street|St|Road|Rd|Avenue|Ave|Drive|Dr|Lane|Ln|Circle|Cir|Court|Ct|Way|Terrace|Extension|Ext)\b\.?"  # "Pine Hill Road"
+    r"|(?:" + STREET_TYPES + r")\b\.?)"
     r"(?:\s*(?:,\s*)?(?:Unit|Apt|Apartment|#|Suite|Ste)\.?\s*[\w-]+"
     r"|\s+\d{1,4}[A-Za-z]?(?=\s*,))?)",                                # bare unit: "330 Sunderland Rd 14, Worcester"
     re.IGNORECASE,
