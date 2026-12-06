@@ -252,6 +252,34 @@ def brockscott(http, site, today):
     return out
 
 
+def city_table(http, site, today):
+    """A plain schedule table with the town in its own column and no state (Harvard
+    Auctioneers): DATE | TIME | ADDRESS | CITY | DEPOSIT | RESULTS. Columns are found by
+    their headings, so their order doesn't matter."""
+    soup = BeautifulSoup(http.get(site["url"]).text, "lxml")
+    out, cols = [], None
+    for tr in soup.find_all("tr"):
+        cells = [P.clean(c.get_text(" ")) for c in tr.find_all(["td", "th"], recursive=False)]
+        heads = [c.upper() for c in cells]
+        if "ADDRESS" in heads and ("CITY" in heads or "TOWN" in heads):
+            cols = {h: i for i, h in enumerate(heads)}
+            continue
+        if not cols or len(cells) < len(cols):
+            continue
+        get = lambda *names: next((cells[cols[n]] for n in names if n in cols), "")
+        town, county = resolve_town(get("CITY", "TOWN"))
+        d = P.parse_date(get("DATE"), today)
+        if not town or not d or not get("ADDRESS"):
+            continue
+        rec = build_record(site["name"], site["url"], get("ADDRESS"), town, county, " | ".join(cells), today)
+        rec.update({"auction_date": d.isoformat(), "auction_time": P.parse_time(get("TIME")) or rec["auction_time"],
+                    "original_date": "", "skip_detail": True,
+                    "deposit": P.fmt_money(P.parse_money(get("DEPOSIT"))) or rec["deposit"],
+                    "status": _norm_status(get("RESULTS", "STATUS")) or "Scheduled"})
+        out.append(rec)
+    return out
+
+
 def servicelink(http, site, today):
     """ServiceLink Auction: its site is a JavaScript app, but it reads a public JSON feed."""
     r = http.get("https://www.servicelinkauction.com/api/listingsvc/v1/listings?state=MA&limit=100",
@@ -565,6 +593,10 @@ def _addr_keys(text):
     return {P.address_key(m.group(1), "") for m in P.ADDRESS_RE.finditer(text)}
 
 
+# "305 Pinehill (aka Pine Hill Road), Orange": the street's proper name is in the aside, so
+# it replaces the short one. An aside naming another house ("(aka 12 Elm St)") is left.
+AKA_STREET_RE = re.compile(r"\b(\d+[A-Za-z]?(?:-\d+)?)\s+[A-Za-z][\w' ]*?\s*\(a/?k/?a\.?\s+(?![NSEW]\s?/?\s?S\b)((?:[A-Z][\w']*\s+){1,3}(?:"
+                           + P.STREET_TYPES + r"))\.?\)", re.I)
 ASIDE_RE = re.compile(r"\s*\((?:a/?k/?a\b\.?|[NSEW]\s?/?\s?S\b)[^)]*\)", re.I)
 
 
@@ -576,7 +608,7 @@ def generic(http, site, today):
     # "250 Gresham Street (W S Gresham Street), Springfield" / "134-136 Bay Street (AKA N S
     # Bay Street), Springfield": the aside hides the town from the address reader.
     for node in soup.find_all(string=ASIDE_RE):
-        node.replace_with(ASIDE_RE.sub("", node))
+        node.replace_with(ASIDE_RE.sub("", AKA_STREET_RE.sub(r"\1 \2", node)))
     base_url = r.url
 
     page_text = soup.get_text(" | ", strip=True)
@@ -671,7 +703,8 @@ def _from_page_text(page_text, addr, town, county, site, today, detail):
 
 PARSERS = {"commonwealth": commonwealth, "baystate": baystate, "towne": towne, "posnik": posnik,
            "servicelink": servicelink, "zekos": zekos, "amg": amg,
-           "landmark": landmark, "atlantic": atlantic, "brockscott": brockscott}
+           "landmark": landmark, "atlantic": atlantic, "brockscott": brockscott,
+           "city_table": city_table}
 
 
 def scrape_site(http, site, today=None, towns=None):
