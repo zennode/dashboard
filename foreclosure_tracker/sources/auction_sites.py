@@ -101,6 +101,10 @@ def commonwealth(http, site, today):
         raw = row.get("Location") or ""
         town, county, street = _split_trailing_town(P.clean(raw.replace("|", " ")))
         if not town:
+            # Kept in the run log so a sale the sheet lacks can be traced to a town we
+            # don't follow or to a spelling the reader didn't recognise.
+            log.info("commonwealth: no tracked town in %r (%s, %s)", P.clean(raw),
+                     P.clean(re.sub(r"<[^>]+>", " ", str(row.get("Date", "")))), P.clean(re.sub(r"<[^>]+>", " ", str(row.get("Status", "")))))
             continue
         if "|" in raw:
             street = P.clean(raw.split("|")[0])
