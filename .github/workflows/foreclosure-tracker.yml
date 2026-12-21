@@ -42,10 +42,22 @@ jobs:
           key: foreclosure-state-${{ github.run_id }}
           restore-keys: foreclosure-state-
 
+      # The tracker emails an alert when a source breaks (see health_alert.py).
       - name: Update Google Sheet
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python tracker.py
+
+      # If the run crashed or timed out, count it; two in a row send an alert email.
+      - name: Alert if the run failed
+        if: failure() || cancelled()
+        env:
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: >-
+          python health_alert.py --run-failed
+          "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       - name: Save tracker state
         if: always()
