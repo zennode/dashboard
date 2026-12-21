@@ -26,6 +26,7 @@ import yaml
 
 import assessor_index
 import calendar_sync
+import health_alert
 import parse as P
 import propstream
 from http_client import Http
@@ -1174,6 +1175,9 @@ def run(cfg, writer, state_path, today=None):
     writer.write_table(tabs["sources"], SOURCE_COLS, [h for h in health if h])
 
     save_state(state_path, state)
+    # Email when a source breaks (only from the real run, not CSV test runs).
+    if isinstance(writer, SheetWriter):
+        health_alert.check(health, os.path.join(os.path.dirname(state_path), "alerts.json"))
     log.info("Done: %d auctions on tracker, %d to call, %d changes", len(rows), len(calls), len(events))
     return rows, calls, events, health
 

@@ -694,3 +694,51 @@ def test_city_table_and_two_word_street_types():
     assert (r["town"], r["auction_date"], r["auction_time"], r["deposit"], r["status"]) == (
         "Southbridge", "2026-12-17", "11:00 AM", "$5,000", "Scheduled")
     assert recs["68 Olde Colonial Dr #2"]["status"] == "Cancelled"
+
+
+def test_source_alerts():
+    import os
+    import tempfile
+    from datetime import datetime, timedelta
+    import health_alert as HA
+
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "alerts.json")
+    open(os.path.join(d, "state.json"), "w").write("{}")
+    sent = []
+    send = lambda subject, body: (sent.append((subject, body)), True)[1]
+    t = datetime(2026, 12, 21, 8, 0)
+
+    def run(rows, hours):
+        return HA.check([dict(Source=n, URL="u", Result=r, Note="boom", **{"Listings In Our Towns": c})
+                         for n, r, c in rows], path, t + timedelta(hours=hours), send)
+
+    good = [("Landmark", "OK", 8), ("Jump", "BLOCKED", 0), ("Towne", "OK", 0)]
+    run(good, 0)
+    run([("Landmark", "ERROR", 0)] + good[1:], 2)
+    assert not sent                                   # one error is not enough
+    p = run([("Landmark", "ERROR", 0)] + good[1:], 4)
+    assert list(p) == ["Landmark"] and len(sent) == 1 and "Landmark" in sent[0][0]
+    assert not HA.payload_problems(sent[0][1])
+    run([("Landmark", "ERROR", 0)] + good[1:], 6)
+    assert len(sent) == 1                             # no repeat within a day
+    run([("Landmark", "ERROR", 0)] + good[1:], 30)
+    assert len(sent) == 2 and "reminder" in sent[1][0]
+    run(good, 32)
+    assert len(sent) == 3 and "working again" in sent[2][0]
+    # A source that had listings and now finds nothing, three runs in a row.
+    for h in (34, 36):
+        run([("Landmark", "OK", 0)] + good[1:], h)
+    assert len(sent) == 3
+    p = run([("Landmark", "OK", 0)] + good[1:], 38)
+    assert "changed its layout" in p["Landmark"][0] and len(sent) == 4
+    run(good, 40)
+    assert len(sent) == 5 and "working again" in sent[4][0]
+    # A crashed run: two in a row alert, the next good run clears it.
+    HA.run_failed("https://run/1", path, t + timedelta(hours=42), send)
+    n = len(sent)
+    assert n == 5
+    HA.run_failed("https://run/2", path, t + timedelta(hours=44), send)
+    assert len(sent) == n + 1 and "Tracker run" in sent[-1][0]
+    run(good, 46)
+    assert "working again" in sent[-1][0]
