@@ -1,0 +1,5 @@
+# This repo is public: workouts, keys and personal settings stay on your machine.
+state/
+.env
+__pycache__/
+.pytest_cache/
