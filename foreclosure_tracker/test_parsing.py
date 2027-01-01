@@ -759,7 +759,8 @@ def test_notices_matched_to_listings_by_address():
     assert T._listing_phrases("270 Sunderland Road Unit No. 38 (Perkins Farm)") == ["270 Sunderland Road", "270 Sunderland Rd"]
     assert "768 East Pleasant Street" in T._listing_phrases("768 East Pleasant St")
 
-    text = {"1": "34 Berkley Street", "2": "768 East Pleasant Street", "3": "72 Mumford Street", "4": "9 Other Street"}
+    text = {"1": "34 Berkley Street", "2": "768 East Pleasant Street", "3": "72 Mumford Street", "4": "9 Other Street",
+            "5": "19 Colonial Avenue", "6": "170 Meadowbrook Road", "7": "8 Again Street"}
 
     class Search:
         def __init__(self, *a):
@@ -768,25 +769,42 @@ def test_notices_matched_to_listings_by_address():
         def ids(self, phrase, days):
             return {i for i, t in text.items() if phrase == t}
 
-    def rec(i, county, d, t):
+    def rec(i, county, d, t, **kw):
         return {"address": "", "town": "", "auction_date": d, "auction_time": t,
-                "notices": [{"ids": [i], "county": county, "borrower": "X"}]}
+                "notices": [{"ids": [i], "county": county, "borrower": "X"}], **kw}
 
     def sale(addr, town, d, t, **kw):
         return dict(address=addr, town=town, auction_date=d, auction_time=t, **kw)
 
-    records = {"N-1": rec("1", "Worcester", "2027-01-04", "12:00 PM"), "N-2": rec("2", "Hampshire", "2027-01-13", "11:00 AM"),
-               "N-3": rec("3", "Worcester", "2027-01-28", "1:00 PM"), "N-4": rec("4", "Worcester", "2027-01-04", "12:00 PM")}
-    for i in ("N-1", "N-2"):  # a guess from the owner's name must not block the match
-        records[i].update(address="1 Wrong Road", town="Ware", gis={"matched_by": "owner name"})
+    def records():
+        r = {"N-1": rec("1", "Worcester", "2027-01-04", "12:00 PM"), "N-2": rec("2", "Hampshire", "2027-01-13", "11:00 AM"),
+             "N-3": rec("3", "Worcester", "2027-01-28", "1:00 PM"), "N-4": rec("4", "Worcester", "2027-01-04", "12:00 PM"),
+             "N-5": rec("5", "Hampden", "2027-01-05", "1:00 PM"), "N-6": rec("6", "Hampden", "2027-01-05", "3:00 PM"),
+             "N-7": rec("7", "Hampden", "2027-02-20", "3:00 PM", original_date="2027-01-06")}
+        for i in ("N-1", "N-2"):  # a guess from the owner's name must not block the match
+            r[i].update(address="1 Wrong Road", town="Ware", gis={"matched_by": "owner name"})
+        return r
+
+    today = date(2027, 1, 1)
     auctions = {"m": sale("72 Mumford Street", "Douglas", "2027-01-28", "1:00 PM")}
+    past = {"p": sale("768 East Pleasant Street", "Amherst", "2027-01-13", "11:00 AM", sources=["Posnik"], status="Removed from site"),
+            # Baystate couldn't be read this run: its rows are carried over, so no second row.
+            "c": sale("19 Colonial Avenue", "Springfield", "2027-01-05", "1:00 PM", sources=["Baystate"], status="Scheduled"),
+            "w": sale("170 Meadowbrook Road", "Agawam", "2027-02-04", "4:00 PM", original_date="2027-01-05", status="Postponed"),
+            # Cancelled, then advertised again for a later date: a new sale.
+            "a": sale("8 Again Street", "Ludlow", "2027-01-06", "3:00 PM", status="Cancelled")}
+    known = {}
     real, T.public_notices.NoticeSearch = T.public_notices.NoticeSearch, Search
     try:
-        left = T.match_by_listing_text(
-            records, auctions, [sale("34 Berkley Street", "Fitchburg", "2027-01-04", "12:00 PM")],
-            {"p": sale("768 East Pleasant Street", "Amherst", "2027-01-13", "11:00 AM", sources=["Posnik"])}, lambda: None)
+        left = T.match_by_listing_text(records(), auctions, [sale("34 Berkley Street", "Fitchburg", "2027-01-04", "12:00 PM")],
+                                       past, known, today, lambda: None)
+        again = T.match_by_listing_text(records(), auctions, [], past, known, today, lambda: None)
     finally:
         T.public_notices.NoticeSearch = real
-    assert set(left) == {"N-2", "N-4"}            # Fitchburg dropped, Douglas joined to its listing
+    assert set(left) == set(again) == {"N-2", "N-4", "N-7"}  # Fitchburg stays dropped when its site can't be read
     assert left["N-2"]["address"] == "768 East Pleasant Street" and "Posnik listed this sale" in left["N-2"]["status_note"]
     assert auctions["m"]["notices"] and not left["N-4"]["address"]
+
+    found = {"N-x": dict(records()["N-5"], address="19 Colonial Ave", town="Springfield"),
+             "N-y": dict(records()["N-7"], address="8 Again St", town="Ludlow")}
+    assert set(T.drop_carried_over(found, auctions, past, today)) == {"N-y"}

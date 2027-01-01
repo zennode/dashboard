@@ -378,30 +378,32 @@ def _listing_phrases(addr):
     return [f"{m.group(1)} {' '.join(words)}"]
 
 
-def match_by_listing_text(records, auctions, elsewhere, past, http_factory=Http):
-    """Notice-only sales with no confirmed address, checked against every listing at the same date and
-    hour: the one whose street address is in the notice's full text is the same sale.
+def match_by_listing_text(records, auctions, elsewhere, past, known, today, http_factory=Http):
+    """Notice-only sales with no confirmed address, checked against every listing at the same
+    date and hour: the one whose street address is in the notice's full text is the same sale.
 
     `elsewhere` holds the auctioneers' listings outside our towns: a notice for one of those
-    is dropped. `past` holds the last run's auctions, for a sale its auctioneer has since taken
-    off the site. Returns the records that are left."""
-    pool = [(None, r) for r in elsewhere] + list(auctions.items())
-    pool += [(None, dict(a, taken_down=True)) for k, a in past.items()
-             if k not in auctions and not k.startswith("N-")]
+    is dropped, and remembered in `known` so it stays dropped when that site can't be read.
+    `past` holds the last run's auctions, for a sale whose site couldn't be read this time
+    (its row is carried over, so the notice needs none) or that was taken off the site.
+    Returns the records that are left."""
+    for key in [k for k, v in known.items() if v["date"] < (today - timedelta(days=120)).isoformat()]:
+        del known[key]
+    pool = [("elsewhere", None, r) for r in elsewhere] + [("listed", k, r) for k, r in auctions.items()]
+    gone = [("past", k, r) for k, r in past.items() if k not in auctions and not k.startswith("N-")]
     out, sessions = {}, {}
     for key, a in records.items():
         n = (a.get("notices") or [{}])[0]
+        if key in known:
+            continue
         out[key] = a
         # An address guessed from the borrower's name alone doesn't settle it.
         guessed = (a.get("gis") or {}).get("matched_by") == "owner name"
         if (a.get("address") and not guessed) or not a.get("auction_date") or not n.get("county"):
             continue
-        dates, ids = {a["auction_date"], a.get("original_date")} - {None, ""}, set(n.get("ids", [n.get("notice_id")]))
-        for k, r in pool:
-            if (not {r.get("auction_date"), r.get("original_date")} & dates
-                    or TOWN_TO_COUNTY.get(r.get("town")) != n["county"]
-                    or (a.get("auction_time") and r.get("auction_time")
-                        and _minutes(a["auction_time"]) != _minutes(r["auction_time"]))):
+        ids = set(n.get("ids", [n.get("notice_id")]))
+        for kind, k, r in pool + gone:
+            if TOWN_TO_COUNTY.get(r.get("town")) != n["county"] or not _same_sale_date(a, r, kind == "past", today):
                 continue
             try:
                 if n["county"] not in sessions:
@@ -411,20 +413,47 @@ def match_by_listing_text(records, auctions, elsewhere, past, http_factory=Http)
             except Exception as e:
                 log.warning("matching %s to listings: %s", n.get("borrower"), e)
                 break  # try again next run
-            log.info("notice for %s is %s, %s", n.get("borrower"), r["address"], r["town"])
-            if k:
-                auctions[k].setdefault("notices", []).extend(a["notices"])
-                del out[key]
-            elif r.get("taken_down"):
+            log.info("notice for %s is %s, %s (%s)", n.get("borrower"), r["address"], r["town"], kind)
+            if kind == "past" and r.get("status") == "Removed from site":
                 _forget_address(a)
                 a["address"], a["town"] = r["address"], r["town"]
                 site = " / ".join(s for s in r.get("sources", []) if s != "Legal notice") or "The auctioneer"
                 a["status_note"] = (f"{site} listed this sale, then took it off the site - it may be cancelled; "
                                     "call to confirm")
-            else:
-                del out[key]  # outside our towns
+                break
+            if kind == "listed":
+                auctions[k].setdefault("notices", []).extend(a["notices"])
+            elif kind == "elsewhere":
+                known[key] = {"address": r["address"], "town": r["town"], "date": a["auction_date"]}
+            del out[key]
             break
     return out
+
+
+def _same_sale_date(a, r, past, today):
+    """Is listing r for the same date and hour as notice a? A listing since postponed has a
+    new hour too, so only its date is compared."""
+    dates = {a["auction_date"], a.get("original_date")} - {None, ""}
+    if not {r.get("auction_date"), r.get("original_date")} & dates:
+        return False
+    # A notice for a later date than last run's listing is news, not the same sale.
+    if past and not today.isoformat() <= a["auction_date"] <= (r.get("auction_date") or ""):
+        return False
+    return (r.get("auction_date") not in dates or not a.get("auction_time") or not r.get("auction_time")
+            or _minutes(a["auction_time"]) == _minutes(r["auction_time"]))
+
+
+def drop_carried_over(notice_only, auctions, past, today):
+    """Drop a notice-only sale whose address is a listing carried over from the last run
+    (its site couldn't be read this time, or it was cancelled): that row already covers it."""
+    held = {}
+    for k, r in past.items():
+        if k not in auctions and not k.startswith("N-") and r.get("address") and r.get("status") != "Removed from site":
+            held[P.address_key(r["address"], r["town"])] = r
+    return {k: a for k, a in notice_only.items()
+            if not (a.get("address") and a.get("auction_date")
+                    and (r := held.get(P.address_key(a["address"], a["town"])))
+                    and _same_sale_date(a, r, True, today))}
 
 
 def locate_by_notice_text(records, gis, state, today, towns, http_factory=Http):
@@ -1183,11 +1212,13 @@ def run(cfg, writer, state_path, today=None):
     typed = writer.read_rows(tabs["tracker"]) + writer.read_rows(tabs["cancelled"])
     use_typed_addresses(notice_only, typed, cfg["town_set"], state.get("auctions", {}))
     enrich(notice_only, gis, cfg["town_set"])
-    notice_only = match_by_listing_text(notice_only, auctions, elsewhere, state.get("auctions", {}))
+    notice_only = match_by_listing_text(notice_only, auctions, elsewhere, state.get("auctions", {}),
+                                        state.setdefault("notices_elsewhere", {}), today)
     enrich({k: a for k, a in notice_only.items() if a.get("address") and not a.get("gis")}, gis, cfg["town_set"])
     locate_by_notice_text(notice_only, gis, state, today, cfg["town_set"])
     locate_by_street_sweep(notice_only, gis, state, today, cfg["town_set"])
     notice_only = fold_into_listings(auctions, notice_only)
+    notice_only = drop_carried_over(notice_only, auctions, state.get("auctions", {}), today)
     # Drop notice-only records whose property turned out to be outside our towns.
     notice_only = {k: a for k, a in notice_only.items() if a["town"] in cfg["town_set"]
                    or (not a["town"] and _may_be_tracked(a, cfg["town_set"]))}
