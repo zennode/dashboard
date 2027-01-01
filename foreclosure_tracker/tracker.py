@@ -379,7 +379,7 @@ def _listing_phrases(addr):
 
 
 def match_by_listing_text(records, auctions, elsewhere, past, http_factory=Http):
-    """Notice-only sales with no address, checked against every listing at the same date and
+    """Notice-only sales with no confirmed address, checked against every listing at the same date and
     hour: the one whose street address is in the notice's full text is the same sale.
 
     `elsewhere` holds the auctioneers' listings outside our towns: a notice for one of those
@@ -392,7 +392,9 @@ def match_by_listing_text(records, auctions, elsewhere, past, http_factory=Http)
     for key, a in records.items():
         n = (a.get("notices") or [{}])[0]
         out[key] = a
-        if a.get("address") or not a.get("auction_date") or not n.get("county"):
+        # An address guessed from the borrower's name alone doesn't settle it.
+        guessed = (a.get("gis") or {}).get("matched_by") == "owner name"
+        if (a.get("address") and not guessed) or not a.get("auction_date") or not n.get("county"):
             continue
         dates, ids = {a["auction_date"], a.get("original_date")} - {None, ""}, set(n.get("ids", [n.get("notice_id")]))
         for k, r in pool:
@@ -414,6 +416,7 @@ def match_by_listing_text(records, auctions, elsewhere, past, http_factory=Http)
                 auctions[k].setdefault("notices", []).extend(a["notices"])
                 del out[key]
             elif r.get("taken_down"):
+                _forget_address(a)
                 a["address"], a["town"] = r["address"], r["town"]
                 site = " / ".join(s for s in r.get("sources", []) if s != "Legal notice") or "The auctioneer"
                 a["status_note"] = (f"{site} listed this sale, then took it off the site - it may be cancelled; "

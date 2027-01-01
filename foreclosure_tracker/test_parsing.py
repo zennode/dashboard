@@ -777,6 +777,8 @@ def test_notices_matched_to_listings_by_address():
 
     records = {"N-1": rec("1", "Worcester", "2027-01-04", "12:00 PM"), "N-2": rec("2", "Hampshire", "2027-01-13", "11:00 AM"),
                "N-3": rec("3", "Worcester", "2027-01-28", "1:00 PM"), "N-4": rec("4", "Worcester", "2027-01-04", "12:00 PM")}
+    for i in ("N-1", "N-2"):  # a guess from the owner's name must not block the match
+        records[i].update(address="1 Wrong Road", town="Ware", gis={"matched_by": "owner name"})
     auctions = {"m": sale("72 Mumford Street", "Douglas", "2027-01-28", "1:00 PM")}
     real, T.public_notices.NoticeSearch = T.public_notices.NoticeSearch, Search
     try:
