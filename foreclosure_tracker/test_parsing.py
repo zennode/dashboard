@@ -694,3 +694,99 @@ def test_city_table_and_two_word_street_types():
     assert (r["town"], r["auction_date"], r["auction_time"], r["deposit"], r["status"]) == (
         "Southbridge", "2026-12-17", "11:00 AM", "$5,000", "Scheduled")
     assert recs["68 Olde Colonial Dr #2"]["status"] == "Cancelled"
+
+
+def test_source_alerts():
+    import os
+    import tempfile
+    from datetime import datetime, timedelta
+    import health_alert as HA
+
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "alerts.json")
+    open(os.path.join(d, "state.json"), "w").write("{}")
+    sent = []
+    send = lambda subject, body: (sent.append((subject, body)), True)[1]
+    t = datetime(2026, 12, 21, 8, 0)
+
+    def run(rows, hours):
+        return HA.check([dict(Source=n, URL="u", Result=r, Note="boom", **{"Listings In Our Towns": c})
+                         for n, r, c in rows], path, t + timedelta(hours=hours), send)
+
+    good = [("Landmark", "OK", 8), ("Jump", "BLOCKED", 0), ("Towne", "OK", 0)]
+    run(good, 0)
+    run([("Landmark", "ERROR", 0)] + good[1:], 2)
+    assert not sent                                   # one error is not enough
+    p = run([("Landmark", "ERROR", 0)] + good[1:], 4)
+    assert list(p) == ["Landmark"] and len(sent) == 1 and "Landmark" in sent[0][0]
+    assert not HA.payload_problems(sent[0][1])
+    run([("Landmark", "ERROR", 0)] + good[1:], 6)
+    assert len(sent) == 1                             # no repeat within a day
+    run([("Landmark", "ERROR", 0)] + good[1:], 30)
+    assert len(sent) == 2 and "reminder" in sent[1][0]
+    run(good, 32)
+    assert len(sent) == 3 and "working again" in sent[2][0]
+    # A source that had listings and now finds nothing, three runs in a row.
+    for h in (34, 36):
+        run([("Landmark", "OK", 0)] + good[1:], h)
+    assert len(sent) == 3
+    p = run([("Landmark", "OK", 0)] + good[1:], 38)
+    assert "changed its layout" in p["Landmark"][0] and len(sent) == 4
+    run(good, 40)
+    assert len(sent) == 5 and "working again" in sent[4][0]
+    # A crashed run: two in a row alert, the next good run clears it.
+    HA.run_failed("https://run/1", path, t + timedelta(hours=42), send)
+    n = len(sent)
+    assert n == 5
+    HA.run_failed("https://run/2", path, t + timedelta(hours=44), send)
+    assert len(sent) == n + 1 and "Tracker run" in sent[-1][0]
+    run(good, 46)
+    assert "working again" in sent[-1][0]
+
+
+def test_notices_matched_to_listings_by_address():
+    import tracker as T
+    from sources.public_notices import GIVEN_BY_RE
+
+    g = GIVEN_BY_RE.search("contained in that certain First Mortgage and Security Agreement granted by Lionhill "
+                           "Realty, LLC, a Massachusetts limited liability company to Eastern Bank, dated May 1, 2020")
+    assert g.group(1).startswith("Lionhill Realty, LLC")
+    g = GIVEN_BY_RE.search("a certain Mortgage dated December 2, 2020 from Mark J. LeBoeuf and Jeanine M. LeBoeuf to "
+                           "UniBank for Savings recorded with")
+    assert (g.group(1), g.group(2)) == ("Mark J. LeBoeuf and Jeanine M. LeBoeuf", "UniBank for Savings")
+    assert T._notice_key(dict(book_page="", docket="", borrower="", mortgage_date="", county="Worcester", ids=["1"])) != \
+        T._notice_key(dict(book_page="", docket="", borrower="", mortgage_date="", county="Worcester", ids=["2"]))
+    assert T._listing_phrases("270 Sunderland Road Unit No. 38 (Perkins Farm)") == ["270 Sunderland Road", "270 Sunderland Rd"]
+    assert "768 East Pleasant Street" in T._listing_phrases("768 East Pleasant St")
+
+    text = {"1": "34 Berkley Street", "2": "768 East Pleasant Street", "3": "72 Mumford Street", "4": "9 Other Street"}
+
+    class Search:
+        def __init__(self, *a):
+            pass
+
+        def ids(self, phrase, days):
+            return {i for i, t in text.items() if phrase == t}
+
+    def rec(i, county, d, t):
+        return {"address": "", "town": "", "auction_date": d, "auction_time": t,
+                "notices": [{"ids": [i], "county": county, "borrower": "X"}]}
+
+    def sale(addr, town, d, t, **kw):
+        return dict(address=addr, town=town, auction_date=d, auction_time=t, **kw)
+
+    records = {"N-1": rec("1", "Worcester", "2027-01-04", "12:00 PM"), "N-2": rec("2", "Hampshire", "2027-01-13", "11:00 AM"),
+               "N-3": rec("3", "Worcester", "2027-01-28", "1:00 PM"), "N-4": rec("4", "Worcester", "2027-01-04", "12:00 PM")}
+    for i in ("N-1", "N-2"):  # a guess from the owner's name must not block the match
+        records[i].update(address="1 Wrong Road", town="Ware", gis={"matched_by": "owner name"})
+    auctions = {"m": sale("72 Mumford Street", "Douglas", "2027-01-28", "1:00 PM")}
+    real, T.public_notices.NoticeSearch = T.public_notices.NoticeSearch, Search
+    try:
+        left = T.match_by_listing_text(
+            records, auctions, [sale("34 Berkley Street", "Fitchburg", "2027-01-04", "12:00 PM")],
+            {"p": sale("768 East Pleasant Street", "Amherst", "2027-01-13", "11:00 AM", sources=["Posnik"])}, lambda: None)
+    finally:
+        T.public_notices.NoticeSearch = real
+    assert set(left) == {"N-2", "N-4"}            # Fitchburg dropped, Douglas joined to its listing
+    assert left["N-2"]["address"] == "768 East Pleasant Street" and "Posnik listed this sale" in left["N-2"]["status_note"]
+    assert auctions["m"]["notices"] and not left["N-4"]["address"]

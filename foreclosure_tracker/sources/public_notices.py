@@ -36,7 +36,8 @@ OTHER_REGISTRY = re.compile(
 )
 
 GIVEN_BY_RE = re.compile(
-    r"(?:mortgage,?\s+(?:given|executed|granted)\s+by|executed\s+by)\s+(.+?)\s+(?:as\s+mortgagors?\s+)?(?:to|in\s+favor\s+of)\s+(.+?)"
+    r"(?:mortgage(?:,?\s+(?:and|fixture|security|assignment|agreement|filing|of|leases|rents)\b){0,12},?\s+(?:given|executed|granted)\s+by"
+    r"|mortgage\s+dated\s+\w+\s+\d{1,2},?\s+\d{4},?\s+from|executed\s+by)\s+(.+?)\s+(?:as\s+mortgagors?\s+)?(?:to|in\s+favor\s+of)\s+(.+?)"
     r"(?:,?\s+(?:dated|said\s+mortgage|and\s+recorded|recorded|as\s+mortgagee\b|its\s+successors)|\s*\.\.\.|$)",
     re.I | re.S,
 )
@@ -352,6 +353,7 @@ def probe(make_http, counties, days, today, towns, workers=6, past_days=3):
         d = today + timedelta(days=k)
         for form in (f"{d:%B} {d.day}, {d.year}",      # November 10, 2026
                      f"{_ordinal(d.day)} day of {d:%B}",  # 10th day of November
+                     f"{d.day} {_ordinal(d.day)[-2:]} day of {d:%B}",  # 7 th day of January (raised "th")
                      f"{d:%B} {_ordinal(d.day)}",       # November 10th
                      f"{d:%m/%d/%Y}"):                  # 11/10/2026 (HUD notices)
             queries.append((form, "auction_date", d.isoformat()))

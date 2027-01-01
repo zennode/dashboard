@@ -58,7 +58,7 @@ auction_sites:
   - {name: Towne, url: "https://currentauctions.towneauction.com", parser: towne}
   - {name: ABC Auctions, url: "https://www.abcauctionscorp.com/current-auctions/"}
   - {name: Auctions RI, url: "http://auctionsri.com/scripts/auctions.asp?category=R"}
-  - {name: Harkins, url: "https://www.harkinsrealestate.com/auction-schedule/"}
+  - {name: Harkins, url: "https://www.harkinsrealestate.com/auction-schedule/", blocked: "the site refuses automated readers (403)"}
   - {name: Posnik, url: "https://posnik.com/cals/_recal.htm", parser: posnik}
   - {name: Sullivan, url: "https://sullivan-auctioneers.com/massachusetts/"}
   - {name: Pesco, url: "https://www.pesco.com/real-estate-auction-calendar/"}

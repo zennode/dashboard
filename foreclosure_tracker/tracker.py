@@ -26,6 +26,7 @@ import yaml
 
 import assessor_index
 import calendar_sync
+import health_alert
 import parse as P
 import propstream
 from http_client import Http
@@ -133,19 +134,23 @@ def save_state(path, state):
 # ---------------------------------------------------------------- collection
 
 def scrape_sites(cfg, today, now_str):
-    listings, health = [], []
+    """Listings in our towns, each site's health, and the listings elsewhere (only used to
+    recognise legal notices for sales outside our towns)."""
+    listings, health, elsewhere = [], [], []
+    nearby = {t for c in cfg["counties"] for t in COUNTY_TOWNS[c]} | cfg["town_set"]
 
     def one(site):
         if site.get("blocked"):  # the site turns automated readers away; don't try every run
             return site, [], None
         try:
-            recs = scrape_site(Http(), site, today, cfg["town_set"])
+            recs = scrape_site(Http(), site, today, nearby)
             return site, recs, None
         except Exception as e:
             return site, [], f"{type(e).__name__}: {str(e)[:150]}"
 
     with cf.ThreadPoolExecutor(8) as ex:
         for site, recs, err in ex.map(one, cfg["auction_sites"]):
+            elsewhere += [r for r in recs if r.get("town") and r["town"] not in cfg["town_set"]]
             recs = [r for r in recs if r["town"] in cfg["town_set"]]
             listings += recs
             note = site.get("note", "")
@@ -159,7 +164,7 @@ def scrape_sites(cfg, today, now_str):
                                     "legal notices; check the site by hand.") if site.get("blocked")
                            else err or note})
             log.info("%-22s %3d listings %s", site["name"], len(recs), err or "")
-    return listings, health
+    return listings, health, elsewhere
 
 
 def collect_notices(cfg, today, now_str):
@@ -356,6 +361,70 @@ def _street_phrases(site_addr):
             name = " ".join(x.title() for x in words[:i])
             return m.group(1), [f"{name} {full}" for full in SUFFIXES[w].split("/")] + [f"{name} {w.title()}"]
     return m.group(1), [" ".join(x.title() for x in words)]
+
+
+def _listing_phrases(addr):
+    """How a notice would print a listing's address: '34 Berkley Street' -> ['34 Berkley Street',
+    '34 Berkley St']. Units and asides after the street are left off."""
+    m = re.match(r"\s*(\d+(?:-\d+)?[A-Za-z]?)\s+(.+)", re.sub(r"[.,(#].*", "", addr or ""))
+    if not m:
+        return []
+    words, full = m.group(2).split(), {v.upper(): k.title() for k, v in SUFFIXES.items() if "/" not in v}
+    for i, w in enumerate(words):
+        if i and (w.upper() in full or w.upper() in SUFFIXES):
+            name = " ".join(words[:i])
+            forms = [full[w.upper()]] if w.upper() in full else SUFFIXES[w.upper()].split("/")
+            return [f"{m.group(1)} {name} {x}" for x in [w] + forms]
+    return [f"{m.group(1)} {' '.join(words)}"]
+
+
+def match_by_listing_text(records, auctions, elsewhere, past, http_factory=Http):
+    """Notice-only sales with no confirmed address, checked against every listing at the same date and
+    hour: the one whose street address is in the notice's full text is the same sale.
+
+    `elsewhere` holds the auctioneers' listings outside our towns: a notice for one of those
+    is dropped. `past` holds the last run's auctions, for a sale its auctioneer has since taken
+    off the site. Returns the records that are left."""
+    pool = [(None, r) for r in elsewhere] + list(auctions.items())
+    pool += [(None, dict(a, taken_down=True)) for k, a in past.items()
+             if k not in auctions and not k.startswith("N-")]
+    out, sessions = {}, {}
+    for key, a in records.items():
+        n = (a.get("notices") or [{}])[0]
+        out[key] = a
+        # An address guessed from the borrower's name alone doesn't settle it.
+        guessed = (a.get("gis") or {}).get("matched_by") == "owner name"
+        if (a.get("address") and not guessed) or not a.get("auction_date") or not n.get("county"):
+            continue
+        dates, ids = {a["auction_date"], a.get("original_date")} - {None, ""}, set(n.get("ids", [n.get("notice_id")]))
+        for k, r in pool:
+            if (not {r.get("auction_date"), r.get("original_date")} & dates
+                    or TOWN_TO_COUNTY.get(r.get("town")) != n["county"]
+                    or (a.get("auction_time") and r.get("auction_time")
+                        and _minutes(a["auction_time"]) != _minutes(r["auction_time"]))):
+                continue
+            try:
+                if n["county"] not in sessions:
+                    sessions[n["county"]] = public_notices.NoticeSearch(http_factory(), [n["county"]])
+                if not any(ids & sessions[n["county"]].ids(p, 60) for p in _listing_phrases(r.get("address"))):
+                    continue
+            except Exception as e:
+                log.warning("matching %s to listings: %s", n.get("borrower"), e)
+                break  # try again next run
+            log.info("notice for %s is %s, %s", n.get("borrower"), r["address"], r["town"])
+            if k:
+                auctions[k].setdefault("notices", []).extend(a["notices"])
+                del out[key]
+            elif r.get("taken_down"):
+                _forget_address(a)
+                a["address"], a["town"] = r["address"], r["town"]
+                site = " / ".join(s for s in r.get("sources", []) if s != "Legal notice") or "The auctioneer"
+                a["status_note"] = (f"{site} listed this sale, then took it off the site - it may be cancelled; "
+                                    "call to confirm")
+            else:
+                del out[key]  # outside our towns
+            break
+    return out
 
 
 def locate_by_notice_text(records, gis, state, today, towns, http_factory=Http):
@@ -722,7 +791,9 @@ def _town_from_notice(named, county):
 
 def _notice_key(n):
     import hashlib
-    raw = (n["book_page"] or n["docket"] or f"{n['borrower']}|{n['mortgage_date']}|{n['county']}").upper()
+    # Two notices whose borrower couldn't be read are not the same sale.
+    who = n["borrower"] or min(n.get("ids") or [n.get("notice_id", "")])
+    raw = (n["book_page"] or n["docket"] or f"{who}|{n['mortgage_date']}|{n['county']}").upper()
     return hashlib.sha1(raw.encode()).hexdigest()[:12]
 
 
@@ -749,7 +820,9 @@ def enrich(auctions, gis, towns):
             elif not a.get("town"):
                 # Every town the notice names counts here, tracked or not: a notice naming
                 # Fitchburg and (in its lender's address) Webster is not a Webster sale.
-                a["town"] = _town_from_notice(n.get("probe_towns", []), n["county"])
+                # Towns in other counties are street names ("98 Sunderland Road, Worcester").
+                a["town"] = _town_from_notice([t for t in n.get("probe_towns", []) if t in COUNTY_TOWNS[n["county"]]],
+                                              n["county"])
 
 
 # ---------------------------------------------------------------- rows
@@ -1047,7 +1120,7 @@ def notice_facts(cfg, state, today):
     store = state.setdefault("notice_facts", {})
     lookback = cfg.get("public_notice_lookback_days", 90)
     # Bump when probe() starts looking for something new, so old notices get searched again.
-    version = 4
+    version = 5
     # Every town in our counties is searched for, tracked or not, so a notice that only
     # names towns we don't follow can be dropped instead of sitting there with no address.
     every_town = sorted({t for c in cfg["counties"] for t in COUNTY_TOWNS[c]} | cfg["town_set"])
@@ -1091,7 +1164,7 @@ def run(cfg, writer, state_path, today=None):
     assessor_index.ensure(Http(timeout=120), assessor_dir, {TOWN_IDS[t] for t in cfg["town_set"]})
     gis = MassGIS(assessor_dir)
 
-    listings, health = scrape_sites(cfg, today, now_str)
+    listings, health, elsewhere = scrape_sites(cfg, today, now_str)
     notices, notice_health = collect_notices(cfg, today, now_str)
     health.append(notice_health)
 
@@ -1110,6 +1183,8 @@ def run(cfg, writer, state_path, today=None):
     typed = writer.read_rows(tabs["tracker"]) + writer.read_rows(tabs["cancelled"])
     use_typed_addresses(notice_only, typed, cfg["town_set"], state.get("auctions", {}))
     enrich(notice_only, gis, cfg["town_set"])
+    notice_only = match_by_listing_text(notice_only, auctions, elsewhere, state.get("auctions", {}))
+    enrich({k: a for k, a in notice_only.items() if a.get("address") and not a.get("gis")}, gis, cfg["town_set"])
     locate_by_notice_text(notice_only, gis, state, today, cfg["town_set"])
     locate_by_street_sweep(notice_only, gis, state, today, cfg["town_set"])
     notice_only = fold_into_listings(auctions, notice_only)
@@ -1174,6 +1249,9 @@ def run(cfg, writer, state_path, today=None):
     writer.write_table(tabs["sources"], SOURCE_COLS, [h for h in health if h])
 
     save_state(state_path, state)
+    # Email when a source breaks (only from the real run, not CSV test runs).
+    if isinstance(writer, SheetWriter):
+        health_alert.check(health, os.path.join(os.path.dirname(state_path), "alerts.json"))
     log.info("Done: %d auctions on tracker, %d to call, %d changes", len(rows), len(calls), len(events))
     return rows, calls, events, health
 
